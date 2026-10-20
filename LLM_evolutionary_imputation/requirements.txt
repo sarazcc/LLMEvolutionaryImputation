@@ -1,0 +1,7 @@
+pandas
+numpy
+scipy
+openai
+python-dotenv
+tqdm
+scikit-learn

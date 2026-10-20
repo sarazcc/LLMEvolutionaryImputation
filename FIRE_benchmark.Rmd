@@ -1,0 +1,839 @@
+---
+title: "Synthetic_FIRE"
+output: html_document
+date: "2026-04-05"
+---
+
+```{r setup, include=FALSE}
+rm(list = ls())
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(fst)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(lubridate)
+```
+
+# README
+This file starts from pre-processed patient-month cohort data from the FIRE database. 
+The key variables are selected in the chunk below. 
+A unique patient ID is encoded with `pat_id`.
+A unique month is encoded with `year_month`.
+Every individual is eligible for the target trial emulation at their first `year_month`, with the eligibility criteria discussed in the manuscript.
+
+# Load
+
+It includes individuals with baseline 
+
+```{r}
+df = readRDS("Data/03_cohorts/Dataset_BMI_GLP1_2years_followup.rds")
+
+set.seed(20260406)
+
+df_sub <- df %>%
+  select(
+    pat_id, index_date, target_day, target_dt, year_month, sex, birth_year, age_at_month,
+    has_hypertension, has_dm, has_dyslipidemia, has_ckd,
+    on_antihypertensive, on_diabetes_drug, on_statin,
+    on_oncology_immunosuppressant, cvd, has_asthma, has_obesity,
+    has_cerebrovascular_diseases, has_atherosclerosis, on_glp1, on_sglt2
+  ) %>%
+  mutate(year_month = as.Date(year_month)) %>%
+  group_by(pat_id) %>% 
+  arrange(year_month) %>% 
+  mutate(assign_group = if_else(first(on_glp1) == 1, "glp1", "sglt2"),
+         assign_glp1 = as.integer(first(on_glp1) == 1L),
+         assign_sglt2 = as.integer(first(on_glp1) == 0L)) %>% 
+  ungroup()
+
+```
+
+
+## Benchmarks (main text, short)
+
+FIRE is used as the real clinical backbone (`pat_id`, `year_month`, demographics, comorbidities, and treatment history), while outcomes and longitudinal predictors are generated semi-synthetically with a known data-generating mechanism. This provides row-level factual and counterfactual quantities (`Y_factual`, `Y_counterfactual`, `Y0`, `Y1`) and a known benchmark causal effect (`ate_true`) for objective method evaluation.
+
+To test missing-data methods, controlled missingness is injected into synthetic continuous covariates (`SynthVar1`-`SynthVar10`) at configurable levels (e.g., 30%, 50%, 80%). Imputation quality and treatment-effect recovery are then compared against known ground truth.
+
+
+#### Description of the dataset for Experimental part II
+
+Before generating synthetic benchmark features, we build a compact `df_sub` with the key variables selected.  
+
+Then we add 10 artificial continuous longitudinal variables indexed by `pat_id` and `year_month`:
+- while shared latent drivers and covariates still tie the series together
+- the same dependency structure (which signals feed which others) is unchanged.
+
+Generation logic for the synthetic variables:
+1. `set.seed(...)` fixes randomness for reproducibility.
+2. `select(...)` keeps the baseline patient/time and clinical covariates only.
+3. `arrange(...)` and `group_by(pat_id)` enforce within-patient temporal ordering.
+4. `latent_*` terms generate patient-level latent traits
+5. `common_state` and `volatility_state` are weakly autocorrelated drivers 
+6. `eps1:eps10` are variable-specific stochastic noise terms.
+7. `group_modify(...)` runs patient-specific recursive simulation so each variable depends on its own past and others.
+8. Initial values (`[1]`) set each variable baseline from covariates + latent traits + noise.
+9. The `for (k in 2:n_i)` recursion introduces autocorrelation, cross-variable dependence, binary effects, latent states, and shocks.
+
+
+```{r}
+df_sub <- df_sub %>%
+  arrange(pat_id, year_month) %>%
+  group_by(pat_id) %>%
+  mutate(
+    t = row_number(),
+    t_scaled = (t - 1) / pmax(n() - 1, 1),
+    age0 = first(age_at_month),
+    age_c = age_at_month - mean(age_at_month, na.rm = TRUE),
+    # Patient-level latent traits
+    latent_1 = rnorm(1, 0, 1),
+    latent_2 = rnorm(1, 0, 1),
+    latent_3 = rnorm(1, 0, 1),
+    # Shared drivers: low AR so month-to-month innovation dominates (LOCF lags badly).
+    common_state = as.numeric(arima.sim(model = list(ar = 0.18), n = n(), sd = 1.35)),
+    volatility_state = as.numeric(arima.sim(model = list(ar = 0.08), n = n(), sd = 1.85)),
+    pulse = rbinom(n(), size = 1, prob = 0.24) * rnorm(n(), mean = 0, sd = 4.5),
+    eps1 = rnorm(n(), 0, 2.15),
+    eps2 = rnorm(n(), 0, 2.35),
+    eps3 = rnorm(n(), 0, 2.25),
+    eps4 = rnorm(n(), 0, 2.25),
+    eps5 = rnorm(n(), 0, 2.2),
+    eps6 = rnorm(n(), 0, 2.85),
+    eps7 = rnorm(n(), 0, 2.9),
+    eps8 = rnorm(n(), 0, 3.0),
+    eps9 = rnorm(n(), 0, 3.1),
+    eps10 = rnorm(n(), 0, 2.55)
+  ) %>%
+  group_modify(~{
+    d <- .x
+    n_i <- nrow(d)
+
+    sm <- svr <- srs <- sai <- slp <- svi <- saf <- sip <- shn <- sms <- numeric(n_i)
+
+    sm[1] <- 12 + 1.3 * d$has_obesity[1] + 1.0 * d$has_dm[1] + 1.6 * d$latent_1[1] + d$eps1[1]
+    svr[1] <- 10 + 1.2 * d$has_hypertension[1] + 0.9 * d$has_dyslipidemia[1] + 0.8 * d$cvd[1] + 1.3 * d$latent_1[1] +
+      0.5 * d$assign_glp1[1] - 0.3 * d$assign_glp1[1] + d$eps2[1]
+    srs[1] <- 8 + 1.5 * d$has_ckd[1] + 0.7 * d$has_hypertension[1] + 1.1 * d$latent_1[1] + d$eps3[1]
+    sai[1] <- 9 + 0.12 * d$age_c[1] + 1.0 * d$latent_2[1] + d$eps4[1]
+    slp[1] <- 7 + 1.1 * d$has_dyslipidemia[1] + 0.6 * d$on_statin[1] + 0.8 * d$latent_2[1] +
+      0.4 * d$assign_glp1[1] - 0.2 * d$assign_glp1[1] + d$eps5[1]
+    svi[1] <- 6 + 0.8 * d$common_state[1] + 1.0 * d$volatility_state[1] + d$pulse[1] + d$eps6[1]
+    saf[1] <- 6 + 0.9 * d$on_antihypertensive[1] + 0.8 * d$on_diabetes_drug[1] + 0.9 * d$latent_2[1] + d$eps7[1]
+    sip[1] <- 9 + 1.0 * d$has_asthma[1] + 0.8 * d$on_oncology_immunosuppressant[1] + 1.2 * d$latent_3[1] + abs(d$pulse[1]) + d$eps8[1]
+    shn[1] <- 11 + 1.0 * d$has_hypertension[1] + 0.7 * d$common_state[1] + 1.4 * d$volatility_state[1] + d$pulse[1] + d$eps9[1]
+    sms[1] <- 8 + 0.9 * d$has_hypertension[1] + 0.8 * d$has_dm[1] + 0.7 * d$has_ckd[1] + 0.6 * d$has_obesity[1] +
+      0.5 * d$has_cerebrovascular_diseases[1] + 0.4 * d$has_atherosclerosis[1] + 1.1 * d$latent_1[1] + d$eps10[1]
+
+    if (n_i > 1) {
+      for (k in 2:n_i) {
+        sm[k] <- 0.28 * sm[k - 1] + 0.11 * svr[k - 1] + 0.09 * srs[k - 1] +
+          0.20 * d$has_obesity[k] + 0.16 * d$has_dm[k] + 0.03 * d$age_c[k] +
+          0.35 * d$assign_glp1[k] - 0.15 * d$assign_glp1[k] +
+          0.48 * d$common_state[k] + 0.32 * d$pulse[k] + d$eps1[k]
+        svr[k] <- 0.26 * svr[k - 1] + 0.12 * sm[k - 1] + 0.10 * slp[k - 1] +
+          0.21 * d$has_hypertension[k] + 0.14 * d$has_dyslipidemia[k] + 0.09 * d$cvd[k] +
+          0.42 * d$common_state[k] + 0.30 * d$volatility_state[k] + d$eps2[k]
+        srs[k] <- 0.28 * srs[k - 1] + 0.13 * sm[k - 1] +
+          0.24 * d$has_ckd[k] + 0.08 * d$has_hypertension[k] + 0.34 * d$common_state[k] +
+          0.45 * d$assign_glp1[k] - 0.10 * d$assign_glp1[k] +
+          0.36 * abs(d$pulse[k]) + d$eps3[k]
+        sai[k] <- 0.26 * sai[k - 1] + 0.14 * sm[k - 1] + 0.02 * d$age_c[k] +
+          0.18 * d$latent_2[k] + d$eps4[k]
+        slp[k] <- 0.26 * slp[k - 1] + 0.15 * svr[k - 1] +
+          0.19 * d$has_dyslipidemia[k] - 0.08 * d$on_statin[k] + 0.34 * d$common_state[k] + d$eps5[k]
+        svi[k] <- 0.18 * svi[k - 1] + 0.26 * saf[k - 1] +
+          0.42 * d$common_state[k] + 0.44 * d$volatility_state[k] + 0.72 * d$pulse[k] + d$eps6[k]
+        saf[k] <- 0.22 * saf[k - 1] + 0.26 * svi[k - 1] +
+          0.15 * d$on_antihypertensive[k] + 0.13 * d$on_diabetes_drug[k] +
+          0.30 * d$assign_glp1[k] + 0.40 * d$assign_glp1[k] +
+          0.20 * d$latent_2[k] + d$eps7[k]
+        sip[k] <- 0.26 * sip[k - 1] + 0.18 * srs[k - 1] +
+          0.20 * d$has_asthma[k] + 0.16 * d$on_oncology_immunosuppressant[k] +
+          0.42 * abs(d$pulse[k]) + 0.34 * d$volatility_state[k] + d$eps8[k]
+        shn[k] <- 0.20 * shn[k - 1] + 0.21 * svr[k - 1] + 0.19 * sip[k - 1] +
+          0.17 * d$has_hypertension[k] + 0.48 * d$volatility_state[k] + 0.78 * d$pulse[k] + d$eps9[k]
+        sms[k] <- 0.30 * sms[k - 1] + 0.11 * sm[k - 1] + 0.11 * svr[k - 1] + 0.11 * srs[k - 1] +
+          0.11 * d$has_hypertension[k] + 0.10 * d$has_dm[k] + 0.09 * d$has_ckd[k] + 0.07 * d$has_obesity[k] +
+          0.06 * d$has_cerebrovascular_diseases[k] + 0.05 * d$has_atherosclerosis[k] +
+          0.36 * d$common_state[k] + d$eps10[k]
+      }
+    }
+
+    d$SynthVar1 <- sm
+    d$SynthVar2 <- svr
+    d$SynthVar3 <- srs
+    d$SynthVar4 <- sai
+    d$SynthVar5 <- slp
+    d$SynthVar6 <- svi
+    d$SynthVar7 <- saf
+    d$SynthVar8 <- sip
+    d$SynthVar9 <- shn
+    d$SynthVar10 <- sms
+    d
+  }) %>%
+  ungroup() %>%
+  select(-t, -t_scaled, -age0, -age_c, -starts_with("latent_"), -common_state, -volatility_state, -pulse, -starts_with("eps"))
+
+glimpse(df_sub)
+```
+
+# Synthetic outcome
+To benchmark more realistic longitudinal modeling, we add a synthetic `outcome` driven by:
+- current continuous synthetic variables,
+- binary clinical/treatment indicators,
+- nonlinear terms and interactions,
+- and irregular follow-up spacing via month gaps plus lagged values.
+
+```{r}
+set.seed(20260419)
+df_sub <- df_sub %>%
+  arrange(pat_id, year_month) %>%
+  group_by(pat_id) %>%
+  mutate(
+    month_gap = as.numeric((lubridate::year(year_month) - lubridate::year(lag(year_month))) * 12 +
+      (lubridate::month(year_month) - lubridate::month(lag(year_month)))),
+    month_gap = if_else(is.na(month_gap), 1, pmax(month_gap, 1)),
+
+    lag_sv1 = lag(SynthVar1),
+    lag_sv2 = lag(SynthVar2),
+    lag_sv3 = lag(SynthVar3),
+    lag_sv9 = lag(SynthVar9),
+
+    # Structural mean under observed treatment (fixed for each row).
+    outcome_mu_obs = 40 +
+      0.20 * SynthVar1 +
+      0.15 * SynthVar2 +
+      0.18 * SynthVar3 +
+      0.12 * SynthVar8 +
+      0.10 * SynthVar10 +
+      0.06 * SynthVar9 +
+      1.8 * has_hypertension + 1.4 * has_dm + 1.1 * has_ckd + 0.9 * has_obesity +
+      0.7 * has_dyslipidemia + 0.6 * cvd +
+      0.5 * on_antihypertensive + 0.4 * on_diabetes_drug + 0.3 * on_statin +
+      -3.55 * assign_glp1 +
+      -0.22 * assign_sglt2 +
+      -0.52 * assign_glp1 * has_ckd +
+      -0.22 * assign_glp1 * has_obesity +
+      0.03 * (SynthVar1 * has_dm) +
+      0.02 * (SynthVar3 * has_ckd) +
+      0.01 * (SynthVar8 * SynthVar9) +
+      0.05 * pmax(age_at_month - 50, 0) +
+      0.7 * log1p(month_gap) +
+      0.08 * month_gap * has_hypertension +
+      0.10 * if_else(is.na(lag_sv1), SynthVar1, lag_sv1) / pmax(month_gap, 1) +
+      0.08 * if_else(is.na(lag_sv2), SynthVar2, lag_sv2) / pmax(month_gap, 1) +
+      0.06 * if_else(is.na(lag_sv3), SynthVar3, lag_sv3) / pmax(month_gap, 1) +
+      0.04 * if_else(is.na(lag_sv9), SynthVar9, lag_sv9) / pmax(month_gap, 1),
+
+    # Individual errors reused for factual and counterfactual potential outcomes.
+    outcome_eps_main = rnorm(n(), 0, 0.5),
+    outcome_eps_spike = (runif(n()) < 0.01) * rnorm(n(), 0, 17),
+    outcome = outcome_mu_obs + outcome_eps_main + outcome_eps_spike
+  ) %>%
+  ungroup() %>%
+  select(-month_gap, -lag_sv1, -lag_sv2, -lag_sv3, -lag_sv9)
+
+summary(df_sub$outcome)
+
+```
+
+# Benchmark ATE calculation
+
+```{r}
+tmp <- df_sub %>%
+  arrange(pat_id, year_month) %>%
+  group_by(pat_id) %>%
+  mutate(
+    month_gap = as.numeric((lubridate::year(year_month)  - lubridate::year(lag(year_month))) * 12 +
+                           (lubridate::month(year_month) - lubridate::month(lag(year_month)))),
+    month_gap = if_else(is.na(month_gap), 1, pmax(month_gap, 1)),
+    lag_sv1   = lag(SynthVar1),
+    lag_sv2   = lag(SynthVar2),
+    lag_sv3   = lag(SynthVar3),
+    lag_sv9   = lag(SynthVar9)
+  ) %>%
+  ungroup()
+
+# Structural mean only under counterfactual treatment A (1 = GLP-1, 0 = SGLT2).
+outcome_mu_fn <- function(df, treatment) {
+  stopifnot(length(treatment) == 1L, treatment %in% c(0L, 1L))
+  n <- nrow(df)
+  assign_glp1_cf <- rep.int(as.integer(treatment == 1L), n)
+  assign_sglt2_cf <- rep.int(as.integer(treatment == 0L), n)
+
+  40 +
+    0.20 * df$SynthVar1 +
+    0.15 * df$SynthVar2 +
+    0.18 * df$SynthVar3 +
+    0.12 * df$SynthVar8 +
+    0.10 * df$SynthVar10 +
+    0.06 * df$SynthVar9 +
+    1.8 * df$has_hypertension + 1.4 * df$has_dm + 1.1 * df$has_ckd + 0.9 * df$has_obesity +
+    0.7 * df$has_dyslipidemia + 0.6 * df$cvd +
+    0.5 * df$on_antihypertensive + 0.4 * df$on_diabetes_drug + 0.3 * df$on_statin +
+    -3.55 * assign_glp1_cf +
+    -0.22 * assign_sglt2_cf +
+    -0.52 * assign_glp1_cf * df$has_ckd +
+    -0.22 * assign_glp1_cf * df$has_obesity +
+    0.03 * (df$SynthVar1 * df$has_dm) +
+    0.02 * (df$SynthVar3 * df$has_ckd) +
+    0.01 * (df$SynthVar8 * df$SynthVar9) +
+    0.05 * pmax(df$age_at_month - 50, 0) +
+    0.7 * log1p(df$month_gap) +
+    0.08 * df$month_gap * df$has_hypertension +
+    0.10 * dplyr::if_else(is.na(df$lag_sv1), df$SynthVar1, df$lag_sv1) / pmax(df$month_gap, 1) +
+    0.08 * dplyr::if_else(is.na(df$lag_sv2), df$SynthVar2, df$lag_sv2) / pmax(df$month_gap, 1) +
+    0.06 * dplyr::if_else(is.na(df$lag_sv3), df$SynthVar3, df$lag_sv3) / pmax(df$month_gap, 1) +
+    0.04 * dplyr::if_else(is.na(df$lag_sv9), df$SynthVar9, df$lag_sv9) / pmax(df$month_gap, 1)
+}
+
+# Factual = observed outcome (outcome_mu_obs + outcome_eps_main + outcome_eps_spike).
+# Counterfactual other arm: same shared errors + small extra draw (counterfactual-only noise).
+mu0 <- outcome_mu_fn(tmp, treatment = 0L)
+mu1 <- outcome_mu_fn(tmp, treatment = 1L)
+e_shared <- tmp$outcome_eps_main + tmp$outcome_eps_spike
+set.seed(20260420)
+eps_cf <- rnorm(nrow(tmp), mean = 0, sd = 0.2)
+
+Y_factual <- tmp$outcome
+Y_counterfactual <- dplyr::if_else(
+  tmp$assign_glp1 == 1L,
+  mu0 + e_shared + eps_cf,
+  mu1 + e_shared + eps_cf
+)
+
+# Full potential outcomes on everyone (same individual e_shared on both arms).
+Y0 <- mu0 + e_shared
+Y1 <- mu1 + e_shared
+
+
+tmp$Y1 = Y1
+tmp$Y0 = Y0
+
+ate_true <- mean(tmp$Y1 - tmp$Y0)
+cat("Benchmark ATE (mean Y(1) - Y(0)):", round(ate_true, 4), "\n")
+
+attr(df_sub, "ate_true") <- ate_true
+attr(df_sub, "Y_factual") <- Y_factual
+attr(df_sub, "Y_counterfactual") <- Y_counterfactual
+
+write.csv(
+  tmp %>% dplyr::select(-dplyr::any_of(c("outcome_mu_obs", "outcome_eps_main", "outcome_eps_spike"))),
+  "Data/02_processed/Data_GLP_SGLT.csv",
+  row.names = FALSE
+)
+```
+
+## Visualisation of all synthetic variables (including outcome)
+
+```{r}
+synth_vars <- c(
+  "SynthVar1", "SynthVar2", "SynthVar3", "SynthVar4", "SynthVar5",
+  "SynthVar6", "SynthVar7", "SynthVar8", "SynthVar9", "SynthVar10",
+  "outcome"
+)
+
+yearly_evolution <- df_sub %>%
+  mutate(year = lubridate::year(year_month)) %>%
+  group_by(year) %>%
+  summarise(across(all_of(synth_vars), ~ mean(.x, na.rm = TRUE)), .groups = "drop") %>%
+  tidyr::pivot_longer(cols = all_of(synth_vars), names_to = "variable", values_to = "mean_value") %>%
+  mutate(variable = factor(variable, levels = synth_vars))
+
+ggplot(yearly_evolution, aes(x = year, y = mean_value)) +
+  geom_line(linewidth = 1.0, color = "#2C7FB8") +
+  geom_point(size = 2.0, color = "#2C7FB8") +
+  facet_wrap(~ variable, scales = "free_y", ncol = 2) +
+  labs(
+    title = "Yearly evolution of synthetic variables",
+    x = "Year",
+    y = "Mean value"
+  ) +
+  theme_minimal(base_size = 18) +
+  theme(
+    strip.text       = element_text(size = 18, face = "bold"),
+    axis.text        = element_text(size = 14),
+    axis.title       = element_text(size = 16),
+    plot.title       = element_text(size = 20, face = "bold"),
+    panel.spacing    = unit(1.2, "lines")
+  )
+
+# Distribution check for all synthetic variables + outcome
+df_sub %>%
+  select(all_of(synth_vars)) %>%
+  tidyr::pivot_longer(cols = everything(), names_to = "variable", values_to = "value") %>%
+  mutate(variable = factor(variable, levels = synth_vars)) %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(
+    aes(y = after_stat(count / sum(count) * 100)),
+    bins  = 40,
+    fill  = "#3B7EA1",
+    color = "white"
+  ) +
+  facet_wrap(~ variable, scales = "free", ncol = 3) +
+  labs(
+    title = "Distribution of synthetic variables and outcome",
+    x     = "Value",
+    y     = "Percent (%)"
+  ) +
+  theme_minimal(base_size = 18) +
+  theme(
+    strip.text       = element_text(size = 18, face = "bold"),
+    axis.text        = element_text(size = 14),
+    axis.title       = element_text(size = 16),
+    plot.title       = element_text(size = 20, face = "bold"),
+    panel.spacing    = unit(1.2, "lines")
+  )
+```
+
+## DAG of generation process
+
+The DAG below encodes the main synthetic data-generating assumptions:  
+- demographic/clinical/treatment nodes influence latent synthetic signals,  
+- latent signals plus time-gap/lag mechanisms influence `outcome`.
+
+```{r}
+dag_edges <- tibble::tribble(
+  ~from, ~to,
+  "age_at_month", "SynthVar1",
+  "age_at_month", "SynthVar4",
+  "has_obesity", "SynthVar1",
+  "has_dm", "SynthVar1",
+  "has_hypertension", "SynthVar2",
+  "has_dyslipidemia", "SynthVar2",
+  "cvd", "SynthVar2",
+  "has_ckd", "SynthVar3",
+  "on_statin", "SynthVar5",
+  "has_asthma", "SynthVar8",
+  "on_oncology_immunosuppressant", "SynthVar8",
+  "has_hypertension", "SynthVar9",
+  "has_hypertension", "SynthVar10",
+  "has_dm", "SynthVar10",
+  "has_ckd", "SynthVar10",
+  "has_obesity", "SynthVar10",
+  "has_cerebrovascular_diseases", "SynthVar10",
+  "has_atherosclerosis", "SynthVar10",
+  "year_month", "month_gap",
+  "SynthVar1", "lag_sv1",
+  "SynthVar2", "lag_sv2",
+  "SynthVar3", "lag_sv3",
+  "SynthVar9", "lag_sv9",
+  "SynthVar1", "outcome",
+  "SynthVar2", "outcome",
+  "SynthVar3", "outcome",
+  "SynthVar8", "outcome",
+  "SynthVar10", "outcome",
+  "SynthVar9", "outcome",
+  "has_hypertension", "outcome",
+  "has_dm", "outcome",
+  "has_ckd", "outcome",
+  "has_obesity", "outcome",
+  "has_dyslipidemia", "outcome",
+  "cvd", "outcome",
+  "on_antihypertensive", "outcome",
+  "on_diabetes_drug", "outcome",
+  "on_statin", "outcome",
+  "month_gap", "outcome",
+  "lag_sv1", "outcome",
+  "lag_sv2", "outcome",
+  "lag_sv3", "outcome",
+  "lag_sv9", "outcome"
+)
+
+print(dag_edges)
+```
+
+```{r}
+# Adjacency matrix (rows = parent/source, columns = child/target)
+# CHANGE: lag nodes are collapsed to their base variables for this matrix.
+collapse_node <- function(x) {
+  dplyr::case_when(
+    x == "lag_sv1" ~ "SynthVar1",
+    x == "lag_sv2" ~ "SynthVar2",
+    x == "lag_sv3" ~ "SynthVar3",
+    x == "lag_sv9" ~ "SynthVar9",
+    TRUE ~ x
+  )
+}
+
+dag_edges_adj <- dag_edges %>%
+  mutate(
+    from_adj = collapse_node(from),
+    to_adj = collapse_node(to)
+  ) %>%
+  distinct(from_adj, to_adj)
+
+dag_nodes <- sort(unique(c(dag_edges_adj$from_adj, dag_edges_adj$to_adj)))
+adj_matrix <- matrix(
+  0L,
+  nrow = length(dag_nodes),
+  ncol = length(dag_nodes),
+  dimnames = list(dag_nodes, dag_nodes)
+)
+
+for (i in seq_len(nrow(dag_edges_adj))) {
+  adj_matrix[dag_edges_adj$from_adj[i], dag_edges_adj$to_adj[i]] <- 1L
+}
+
+adj_matrix_df <- as.data.frame(adj_matrix)
+adj_matrix_df <- tibble::rownames_to_column(adj_matrix_df, var = "from")
+
+print(adj_matrix_df)
+
+write.csv(adj_matrix_df, "Data/02_processed/DAG_all.csv")
+```
+
+```{r}
+
+  dag_labels_plot <- c(
+    age_at_month              = "Age",
+    has_obesity               = "Obesity",
+    has_dm                    = "Diabetes",
+    has_hypertension          = "Hypertension",
+    has_dyslipidemia          = "Dyslipidemia",
+    has_ckd                   = "CKD",
+    has_asthma                = "Asthma",
+    has_cerebrovascular_diseases = "Cerebrovasc.",
+    has_atherosclerosis       = "Atherosclerosis",
+    cvd                       = "CVD",
+    on_statin                 = "Statin",
+    on_antihypertensive       = "Anti-HTN",
+    on_diabetes_drug          = "DM drug",
+    on_oncology_immunosuppressant = "Immunosupp.",
+    year_month                = "Calendar time",
+    month_gap                 = "Month gap",
+    SynthVar1                 = "SV1",
+    SynthVar2                 = "SV2",
+    SynthVar3                 = "SV3",
+    SynthVar4                 = "SV4",
+    SynthVar5                 = "SV5",
+    SynthVar8                 = "SV8",
+    SynthVar9                 = "SV9",
+    SynthVar10                = "SV10",
+    lag_sv1                   = "Lag SV1",
+    lag_sv2                   = "Lag SV2",
+    lag_sv3                   = "Lag SV3",
+    lag_sv9                   = "Lag SV9",
+    outcome                   = "Outcome"
+  )
+
+  g <- igraph::graph_from_data_frame(dag_edges, directed = TRUE)
+  igraph::V(g)$label <- unname(
+    dplyr::coalesce(dag_labels_plot[igraph::V(g)$name], igraph::V(g)$name)
+  )
+
+  # Manual layout: 4 columns (covariates | SynthVars | lags+gap | outcome)
+  # with generous vertical spacing so no two labels overlap.
+  node_pos <- tibble::tibble(
+    name = c(
+      # --- column 0: clinical/demographic covariates ---
+      "age_at_month", "has_hypertension", "has_dm", "has_obesity",
+      "has_dyslipidemia", "has_ckd", "cvd", "has_asthma",
+      "on_oncology_immunosuppressant", "has_cerebrovascular_diseases",
+      "has_atherosclerosis", "on_statin", "on_antihypertensive",
+      "on_diabetes_drug", "year_month",
+      # --- column 1: synthetic variables ---
+      "SynthVar1", "SynthVar2", "SynthVar3", "SynthVar4",
+      "SynthVar5", "SynthVar8", "SynthVar9", "SynthVar10",
+      # --- column 2: lag nodes + month gap ---
+      "lag_sv1", "lag_sv2", "lag_sv3", "lag_sv9", "month_gap",
+      # --- column 3: outcome ---
+      "outcome"
+    ),
+    x = c(rep(3, 15), rep(4.5, 8), rep(6, 5), 7.5),
+    y = c(
+      # covariates: evenly spaced top-to-bottom
+      28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0,
+      # SynthVars: aligned to their main covariate parents
+      24.5, 21, 18.5, 15, 11.5, 8, 4.5, 1,
+      # lags + month_gap
+      24.5, 21, 18, 4.5, 1,
+      # outcome: vertically centred
+      12
+    )
+  )
+
+  all_nodes  <- igraph::V(g)$name
+  lay_x <- node_pos$x[match(all_nodes, node_pos$name)]
+  lay_y <- node_pos$y[match(all_nodes, node_pos$name)]
+  lay   <- ggraph::create_layout(g, layout = "manual", x = lay_x, y = lay_y)
+
+  ggraph::ggraph(lay) +
+    ggraph::geom_edge_link(
+      color       = "yellow3",
+      alpha       = 0.75,
+      width       = 0.65,
+      arrow       = grid::arrow(length = grid::unit(3.5, "mm"), type = "closed"),
+      end_cap     = ggraph::circle(7, "mm"),
+      start_cap   = ggraph::circle(3, "mm")
+    ) +
+    ggraph::geom_node_label(
+      ggplot2::aes(label = label),
+      fill        = "beige",
+      color       = "olivedrab",
+      size        = 4.1,
+      fontface    = "bold",
+      family      = "Helvetica",
+      label.size  = 0.6,
+      label.r     = ggplot2::unit(0.22, "lines"),
+      label.padding = ggplot2::unit(0.32, "lines")
+    ) +
+    ggplot2::theme_void(base_size = 20)
+```
+
+## Conditional MAR missingness 
+
+We now create a copy of the synthetic dataset and inject missing values under a Missing Not At Random (MNAR) mechanism.  
+For each continuous synthetic variable, the probability of being missing at a given month is modeled as a logistic function of observed covariates/time (e.g., age, comorbidities, treatment, calendar year) and then calibrated to target ~X% missingness. This creates conditional missingness rather than purely random deletion.
+
+```{r}
+set.seed(20260407)
+df_sub_mar <- df_sub %>%
+  arrange(pat_id, year_month) %>%
+  group_by(pat_id) %>%
+  mutate(lag_outcome = lag(outcome)) %>%
+  ungroup()
+
+cont_vars <- c(
+  "SynthVar1",
+  "SynthVar2",
+  "SynthVar3",
+  "SynthVar4",
+  "SynthVar5",
+  "SynthVar6",
+  "SynthVar7",
+  "SynthVar8",
+  "SynthVar9",
+  "SynthVar10"
+)
+
+target_missing <- 0.30
+
+# Common observed predictors used to define MAR probabilities
+mar_pred <- df_sub_mar %>%
+  mutate(
+    year_num = lubridate::year(year_month),
+    age_z = as.numeric(scale(age_at_month)),
+    dm = as.numeric(has_dm),
+    htn = as.numeric(has_hypertension),
+    ckd = as.numeric(has_ckd),
+    obese = as.numeric(has_obesity),
+    tx_ahtn = as.numeric(on_antihypertensive),
+    tx_dm = as.numeric(on_diabetes_drug),
+    tx_statin = as.numeric(on_statin)
+  )
+
+for (v in cont_vars) {
+  # Variable-specific linear predictor for missingness propensity
+  lp <- with(
+    mar_pred,
+    0.45 * age_z +
+      0.35 * dm + 0.30 * htn + 0.25 * ckd + 0.20 * obese +
+      0.20 * tx_ahtn + 0.15 * tx_dm + 0.10 * tx_statin +
+      0.03 * (year_num - min(year_num, na.rm = TRUE)) +
+      0.12 * rnorm(nrow(mar_pred))
+  )
+
+  # Add variable-specific dependence on current value magnitude (still MAR-like in practice
+  # because synthetic variables are observed before masking is applied in this simulation step).
+  x_std <- as.numeric(scale(df_sub_mar[[v]]))
+  lp <- lp + 0.20 * x_std
+
+  # Calibrate intercept so average missingness is near target_missing
+  f_root <- function(a) mean(plogis(a + lp)) - target_missing
+  alpha <- uniroot(f_root, interval = c(-12, 12))$root
+  p_miss <- plogis(alpha + lp)
+
+  miss_flag <- rbinom(nrow(df_sub_mar), size = 1, prob = p_miss)
+  df_sub_mar[[v]][miss_flag == 1] <- NA_real_
+}
+
+missing_summary <- tibble(
+  variable = cont_vars,
+  missing_prop = vapply(cont_vars, function(v) mean(is.na(df_sub_mar[[v]])), numeric(1))
+)
+print(missing_summary)
+
+write.csv(df_sub_mar, "Data/02_processed/Data_GLP_SGLT_MCAR_30.csv")
+```
+
+## MissForest imputation on `df_sub_mar`
+
+```{r}
+
+# Prepare data ────────────────────────────────────────────────────────────
+# year_month stays as "YYYY-MM" character → <= comparison is correct
+# (lexicographic order == chronological order for YYYY-MM format)
+df_sub_mar_mf <- df_sub_mar %>%
+  mutate(
+    sex          = as.factor(sex),
+    assign_group = as.factor(assign_group)
+    # Do NOT convert year_month to factor here
+  ) %>%
+  arrange(year_month, pat_id)  # sort BEFORE anything else
+
+# Encode time as an integer rank (1, 2, 3…) so RF captures temporal trend
+month_levels          <- sort(unique(df_sub_mar_mf$year_month))
+df_sub_mar_mf         <- df_sub_mar_mf %>%
+  mutate(year_month_int = as.integer(match(year_month, month_levels)))
+
+impute_targets <- cont_vars
+
+predictor_vars <- setdiff(
+  names(df_sub_mar_mf),
+  c(
+    "outcome", "Y0", "Y1",           # never leak outcome
+    "index_date", "target_day", "target_dt",
+    "year_month",                     # replaced by year_month_int (numeric)
+    "pat_id"                          # high-cardinality ID adds noise; remove
+                                      # OR: keep as factor if clinically meaningful
+  )
+)
+
+vars_with_na <- intersect(
+  impute_targets,
+  names(df_sub_mar_mf)[vapply(df_sub_mar_mf, anyNA, logical(1))]
+)
+cat("Variables with missing data:\n")
+print(vars_with_na)
+
+# missForest ────────────
+# year_month_int encodes temporal ordering so the forest respects time.
+# outcome / Y0 / Y1 are excluded from predictors 
+# Cross-sectional rows from later months can inform imputation of earlier ones
+mf_input <- as.data.frame(df_sub_mar_mf[, predictor_vars, drop = FALSE])
+
+mf_fit <- missForest::missForest(
+  xmis         = mf_input,
+  maxiter      = 7,
+  ntree        = 100,
+  variablewise = TRUE,
+  verbose      = TRUE
+)
+
+cat("MissForest OOB error:\n")
+print(mf_fit$OOBerror)
+
+# Write back only impute_targets that missForest kept (drops 100%-NA columns).
+available_targets <- intersect(impute_targets, names(mf_fit$ximp))
+df_sub_mar_mf[, available_targets] <- mf_fit$ximp[, available_targets, drop = FALSE]
+
+
+# Post-imputation check ───────────────────────────────────────────────────
+imputation_check <- tibble(
+  variable    = vars_with_na,
+  n_na_before = as.integer(vapply(
+    df_sub_mar[, vars_with_na, drop = FALSE], function(x) sum(is.na(x)), numeric(1)
+  )),
+  n_na_after  = as.integer(vapply(
+    df_sub_mar_mf[, vars_with_na, drop = FALSE], function(x) sum(is.na(x)), numeric(1)
+  ))
+)
+print(imputation_check)
+
+write.csv(df_sub_mar_mf, "Data/02_processed/Data_GLP_SGLT_MCAR_imputed_MissForest_30.csv")
+```
+
+## Imputation benchmark: MissForest vs LOCF vs ground truth
+
+```{r}
+# ── LOCF on the missing dataset (within patient, forward then backward for leading NAs)
+df_sub_locf <- df_sub_mar %>%
+  arrange(pat_id, year_month) %>%
+  group_by(pat_id) %>%
+  mutate(across(all_of(cont_vars),
+                ~ zoo::na.locf(zoo::na.locf(.x, na.rm = FALSE),
+                               na.rm = FALSE, fromLast = TRUE))) %>%
+  ungroup()
+
+# ── Join ground truth / missing mask / MissForest / LOCF on (pat_id, year_month)
+truth_long <- df_sub %>%
+  select(pat_id, year_month, all_of(cont_vars)) %>%
+  tidyr::pivot_longer(all_of(cont_vars), names_to = "variable", values_to = "truth")
+
+mar_long <- df_sub_mar %>%
+  select(pat_id, year_month, all_of(cont_vars)) %>%
+  tidyr::pivot_longer(all_of(cont_vars), names_to = "variable", values_to = "val_mar")
+
+mf_long <- df_sub_mar_mf %>%
+  select(pat_id, year_month, all_of(cont_vars)) %>%
+  tidyr::pivot_longer(all_of(cont_vars), names_to = "variable", values_to = "val_mf")
+
+locf_long <- df_sub_locf %>%
+  select(pat_id, year_month, all_of(cont_vars)) %>%
+  tidyr::pivot_longer(all_of(cont_vars), names_to = "variable", values_to = "val_locf")
+
+eval_long <- truth_long %>%
+  left_join(mar_long,  by = c("pat_id", "year_month", "variable")) %>%
+  left_join(mf_long,   by = c("pat_id", "year_month", "variable")) %>%
+  left_join(locf_long, by = c("pat_id", "year_month", "variable")) %>%
+  # Evaluate ONLY on rows that were originally missing
+  filter(is.na(val_mar)) %>%
+  filter(!is.na(truth))
+
+# ── Per-variable metrics
+perf_tbl <- eval_long %>%
+  group_by(variable) %>%
+  summarise(
+    n_missing       = n(),
+    RMSE_MissForest = sqrt(mean((val_mf   - truth)^2, na.rm = TRUE)),
+    RMSE_LOCF       = sqrt(mean((val_locf - truth)^2, na.rm = TRUE)),
+    MAE_MissForest  = mean(abs(val_mf   - truth), na.rm = TRUE),
+    MAE_LOCF        = mean(abs(val_locf - truth), na.rm = TRUE),
+    R2_MissForest   = 1 - sum((val_mf   - truth)^2, na.rm = TRUE) /
+                          sum((truth - mean(truth, na.rm = TRUE))^2, na.rm = TRUE),
+    R2_LOCF         = 1 - sum((val_locf - truth)^2, na.rm = TRUE) /
+                          sum((truth - mean(truth, na.rm = TRUE))^2, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(variable = factor(variable, levels = cont_vars)) %>%
+  arrange(variable)
+
+print(perf_tbl)
+
+# ── Summary across all variables
+cat("\n── Overall (mean across variables) ──\n")
+perf_tbl %>%
+  summarise(
+    RMSE_MissForest = mean(RMSE_MissForest),
+    RMSE_LOCF       = mean(RMSE_LOCF),
+    MAE_MissForest  = mean(MAE_MissForest),
+    MAE_LOCF        = mean(MAE_LOCF),
+    R2_MissForest   = mean(R2_MissForest),
+    R2_LOCF         = mean(R2_LOCF)
+  ) %>%
+  print()
+
+# ── RMSE comparison plot
+perf_tbl %>%
+  tidyr::pivot_longer(
+    cols = c(RMSE_MissForest, RMSE_LOCF),
+    names_to  = "method",
+    values_to = "RMSE",
+    names_prefix = "RMSE_"
+  ) %>%
+  ggplot(aes(x = variable, y = RMSE, fill = method)) +
+  geom_col(position = "dodge", width = 0.65) +
+  scale_fill_manual(values = c(MissForest = "#2C7FB8", LOCF = "#E07B54"),
+                    labels = c(MissForest = "MissForest", LOCF = "LOCF")) +
+  labs(
+    title = "Imputation RMSE vs ground truth (only on masked values)",
+    x = NULL, y = "RMSE", fill = "Method"
+  ) +
+  theme_minimal(base_size = 16) +
+  theme(
+    axis.text.x  = element_text(angle = 35, hjust = 1, size = 14),
+    legend.position = "top",
+    plot.title   = element_text(face = "bold", size = 16)
+  )
+
+```
+
+
+
+
+
+
